@@ -1,0 +1,18 @@
+# Never upload licensed medical echocardiogram videos or raw datasets
+data/
+*.avi
+*.mp4
+*.mov
+*.png
+*.jpg
+*.csv
+*.zip
+
+# Large raw checkpoints & caches (echonet_ef_bundle.pkl is tracked for Streamlit Cloud)
+*.pt
+*.pth
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
