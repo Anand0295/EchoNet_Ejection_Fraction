@@ -39,3 +39,7 @@ Evaluating pumping strength requires temporal motion rather than a single still 
 - Domain: Cardiovascular Ultrasound Imaging
 
 This repository implements the complete echocardiogram preprocessing, clip sampling, multi-clip averaging, and clean Streamlit inference workflow without tracking licensed ultrasound videos on GitHub.
+
+## Live App
+
+- https://echonetejectionfraction-gihzpyubzwgsc5qenyp9xb.streamlit.app
