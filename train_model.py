@@ -72,13 +72,20 @@ class EchoVideoDataset(Dataset):
 
 
 class EchoNetR2Plus1D(torch.nn.Module):
-    """Pretrained Kinetics-400 R(2+1)D-18 video CNN adapted for Ejection Fraction (%) regression."""
+    """Pretrained Kinetics-400 R(2+1)D-18 video CNN with Dropout-regularized EF regression head."""
 
-    def __init__(self, pretrained: bool = True):
+    def __init__(self, pretrained: bool = True, dropout: float = 0.35):
         super().__init__()
         weights = R2Plus1D_18_Weights.KINETICS400_V1 if pretrained else None
         self.net = torchvision.models.video.r2plus1d_18(weights=weights)
-        self.net.fc = torch.nn.Linear(self.net.fc.in_features, 1)
+        in_features = self.net.fc.in_features
+        self.net.fc = torch.nn.Sequential(
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(in_features, 128),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(dropout * 0.5),
+            torch.nn.Linear(128, 1),
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
@@ -93,29 +100,49 @@ def predict_ef(
     n_clips: int = 5,
     clip_length: int = 32,
     period: int = 2,
-) -> float:
-    """Predict Ejection Fraction (%) across multiple clips per video and average them."""
+    return_uncertainty: bool = False,
+) -> float | tuple[float, float]:
+    """Predict Ejection Fraction (%) across multiple clips per video and optionally return clip std."""
     device = device or torch.device("cpu")
     t = video.shape[1]
     span = (clip_length - 1) * period + 1
     starts = np.linspace(0, max(t - span, 0), n_clips).astype(int)
     clips = np.stack([sample_clip(video, int(s), length=clip_length, period=period) for s in starts])
     clips_norm = normalize(clips, mean, std)
+    was_training = model.training
+    model.eval()
     with torch.no_grad():
         preds = model(torch.from_numpy(clips_norm).to(device).float()).squeeze(-1).cpu().numpy()
-    return float(np.clip(preds.mean(), 5.0, 95.0))
+    model.train(was_training)
+    clipped = np.clip(preds, 5.0, 95.0)
+    mean_ef = float(clipped.mean())
+    if return_uncertainty:
+        return mean_ef, float(clipped.std())
+    return mean_ef
+
+
+def check_ef_fit(train_mae: float, val_mae: float, baseline_mae: float) -> str:
+    """Audit EchoNet model for underfitting vs overfitting."""
+    if val_mae >= baseline_mae * 0.85:
+        return "UNDERFITTING (Model not beating mean baseline cleanly)"
+    if (val_mae - train_mae) > 5.0:
+        return "OVERFITTING (Increase L1/L2 or multi-clip regularization)"
+    return "GOOD GENERALIZATION (Balanced fit)"
 
 
 def train_model(
     data_dir: str | Path = "data",
     subset_limit: int | None = 120,
-    epochs: int = 8,
+    epochs: int = 4,
     batch_size: int = 4,
-    lr: float = 2e-4,
+    lr: float = 4e-4,
+    l1_lambda: float = 1e-5,
+    l2_lambda: float = 1e-3,
+    patience: int = 3,
     n_clips: int = 3,
     pretrained: bool = True,
 ) -> tuple[torch.nn.Module, pd.DataFrame, dict[str, list]]:
-    """Train R(2+1)D-18 on official TRAIN split and evaluate multi-clip MAE/MSE/R2 on VAL."""
+    """Train R(2+1)D-18 with L1/L2 regularization & early stopping; evaluate MAE/MSE/R2 on VAL."""
     torch.manual_seed(42)
     np.random.seed(42)
 
@@ -133,7 +160,10 @@ def train_model(
     baseline_mae = float(mean_absolute_error(val_df["EF"].values, baseline_preds))
     baseline_mse = float(mean_squared_error(val_df["EF"].values, baseline_preds))
     baseline_r2 = float(r2_score(val_df["EF"].values, baseline_preds))
-    print(f"[Official Split] Train: {len(train_df)} | Val: {len(val_df)} | Mean-EF Baseline MAE: {baseline_mae:.2f}%")
+    print(
+        f"[Official Split] Train: {len(train_df)} | Val: {len(val_df)} | "
+        f"Mean-EF Baseline MAE: {baseline_mae:.2f}% | L1={l1_lambda} | L2={l2_lambda}"
+    )
 
     train_ds = EchoVideoDataset(train_df, video_dir, mean, std, random_start=True)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
@@ -142,16 +172,17 @@ def train_model(
 
     device = get_device()
     model = EchoNetR2Plus1D(pretrained=pretrained).to(device)
-    # Initialize output bias near training mean EF to stabilize early percentage regression
-    torch.nn.init.constant_(model.net.fc.bias, baseline_ef)
+    torch.nn.init.constant_(model.net.fc[-1].bias, baseline_ef)
     loss_fn = torch.nn.MSELoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
+    # Explicit L2 weight_decay + explicit L1 penalty on regression head weights
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=l2_lambda)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
 
     best_val_mae = float("inf")
     best_state = None
     best_train = {"mae": baseline_mae, "mse": baseline_mse, "r2": 0.0}
     best_val = {"mae": baseline_mae, "mse": baseline_mse, "r2": baseline_r2}
+    no_improve = 0
     history: dict[str, list] = {
         "epoch": [],
         "train_mae": [],
@@ -167,7 +198,8 @@ def train_model(
             x, y = x.to(device), y.to(device)
             optimizer.zero_grad()
             preds = model(x).squeeze(-1)
-            loss = loss_fn(preds, y)
+            l1_norm = sum(p.abs().sum() for p in model.net.fc.parameters())
+            loss = loss_fn(preds, y) + l1_lambda * l1_norm
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -196,16 +228,25 @@ def train_model(
         history["train_r2"].append(train_r2)
         history["val_r2"].append(val_r2)
 
-        if val_mae < best_val_mae:
+        if val_mae < best_val_mae - 0.05:
             best_val_mae = val_mae
             best_train = {"mae": train_mae, "mse": train_mse, "r2": train_r2}
             best_val = {"mae": val_mae, "mse": val_mse, "r2": val_r2}
             best_state = {k: v.detach().cpu().half() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
 
         print(f"Epoch {epoch}/{epochs} | Train MAE: {train_mae:.2f}% (R2: {train_r2:.4f}) | Val MAE: {val_mae:.2f}% | MSE: {val_mse:.2f} | R2: {val_r2:.4f}")
+        if no_improve >= patience:
+            print(f"[EarlyStopping] Stopped at epoch {epoch} (no validation MAE improvement for {patience} epochs).")
+            break
 
     if best_state is not None:
         model.load_state_dict({k: v.float() for k, v in best_state.items()})
+
+    fit_status = check_ef_fit(best_train["mae"], best_val["mae"], baseline_mae)
+    print(f"[Fit Diagnostic] {fit_status}")
 
     metrics_df = pd.DataFrame(
         [
@@ -219,7 +260,7 @@ def train_model(
                 "Val R2": round(baseline_r2, 4),
             },
             {
-                "Model": "EchoNet R(2+1)D-18 (5-Clip Avg)",
+                "Model": "EchoNet R(2+1)D-18 (Multi-Clip Avg)",
                 "Train MAE (%)": best_train["mae"],
                 "Val MAE (%)": best_val["mae"],
                 "Train MSE": best_train["mse"],
@@ -239,6 +280,9 @@ def train_model(
         "clip_length": 32,
         "clip_period": 2,
         "n_clips": n_clips,
+        "l1_lambda": l1_lambda,
+        "l2_lambda": l2_lambda,
+        "fit_status": fit_status,
         "metrics": metrics_df.to_dict(orient="records"),
         "history": history,
     }

@@ -5,6 +5,33 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+from sklearn.preprocessing import OneHotEncoder
+
+
+def encode_ef_clinical_bands(df: pd.DataFrame) -> tuple[pd.DataFrame, OneHotEncoder]:
+    """Encode Ejection Fraction clinical severity bands and splits cleanly with OneHotEncoder."""
+    out = df.copy()
+    out["ef_band"] = pd.cut(
+        out["EF"],
+        bins=[-1.0, 40.0, 55.0, 100.0],
+        labels=["Reduced (<40%)", "Mildly Reduced (40-54%)", "Normal (>=55%)"],
+    ).astype(object)
+    encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
+    encoded = encoder.fit_transform(out[["ef_band", "Split"]].astype(str))
+    cols = list(encoder.get_feature_names_out(["ef_band", "Split"]))
+    return pd.DataFrame(encoded, index=out.index, columns=cols), encoder
+
+
+def validate_echo_video(video: np.ndarray) -> tuple[bool, str]:
+    """Verify minimum frames, pixel contrast, and cardiac motion to prevent hallucinations on blank/still inputs."""
+    if video is None or video.ndim != 4 or video.shape[1] < 8:
+        return False, "Video must contain at least 8 frames."
+    if float(np.std(video)) < 2.5:
+        return False, "Ultrasound frame contrast is too low (blank or uniform clip)."
+    motion = float(np.mean(np.abs(np.diff(video[0], axis=0))))
+    if motion < 0.15:
+        return False, "No cardiac wall motion detected across frames (static image/clip)."
+    return True, "Valid beating-heart ultrasound sequence."
 
 
 def _resolve_video_path(video_dir: str | Path, file_name: str) -> Path:
@@ -122,7 +149,7 @@ def ensure_echonet_data(data_dir: str | Path = "data") -> tuple[Path, Path]:
     )
     video_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(42)
-    splits = ["TRAIN"] * 28 + ["VAL"] * 12 + ["TEST"] * 10
+    splits = ["TRAIN"] * 18 + ["VAL"] * 8 + ["TEST"] * 4
     rows = []
     for idx, split in enumerate(splits):
         fname = f"ECHO_{idx:04d}.avi"

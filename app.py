@@ -9,7 +9,7 @@ import numpy as np
 import streamlit as st
 import torch
 
-from preprocessing import load_video
+from preprocessing import load_video, validate_echo_video
 from train_model import BUNDLE_PATH, EchoNetR2Plus1D, predict_ef
 
 st.set_page_config(
@@ -110,26 +110,35 @@ with st.container(border=True):
         st.caption(f"Video frames loaded: {t_total} | Resolution: 112x112")
 
     with col_in:
-        if st.button("Predict Ejection Fraction", type="primary"):
-            ef_pred = predict_ef(
+        valid_vid, vid_reason = validate_echo_video(video_arr)
+        if not valid_vid:
+            st.warning(f"Input blocked from inference: {vid_reason}")
+        elif st.button("Predict Ejection Fraction", type="primary"):
+            ef_pred, ef_std = predict_ef(
                 model,
                 video_arr,
                 ch_mean,
                 ch_std,
                 device=torch.device("cpu"),
                 n_clips=n_clips,
+                return_uncertainty=True,
             )
             st.session_state["echo_ef"] = ef_pred
+            st.session_state["echo_std"] = ef_std
             st.session_state["echo_clips"] = n_clips
 
         if "echo_ef" in st.session_state:
             ef = st.session_state["echo_ef"]
+            ef_std = st.session_state.get("echo_std", 0.0)
             used_clips = st.session_state["echo_clips"]
             m1, m2 = st.columns(2)
             m1.metric("Ejection Fraction", f"{ef:.1f}%")
             m2.metric("Clips Averaged", f"{used_clips}")
+            st.write(f"Clip-to-clip consistency (± std): **± {ef_std:.1f}%**")
 
-            if ef >= 55.0:
+            if ef_std >= 8.0:
+                st.warning("High clip variance detected — review video window and image quality.")
+            elif ef >= 55.0:
                 st.info("Normal left-ventricular pumping range (typically 55% to 70%).")
             elif ef >= 40.0:
                 st.warning("Mildly reduced ejection fraction range (40% to 54%).")
